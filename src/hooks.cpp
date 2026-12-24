@@ -523,7 +523,8 @@ struct CardListGuard
 // The game's draw_card renders a card into its own surface (gm.card_surf_final) before placing it on screen.
 // Calling it on a rebuilt card and reading that surface back gives the card exactly as the game shows it.
 static RValue g_CardTarget;   // small throwaway target for the final on-screen step
-static bool DrawCardPicture(const RValue& card, const fs::path& out)
+struct CardPicture { fs::path file; int w = 0, h = 0; std::vector<uint8_t> px; };
+static bool DrawCardPicture(const RValue& card, CardPicture& out)
 {
 	bool ok = false;
 	GM_Guarded([&] {
@@ -563,17 +564,27 @@ static bool DrawCardPicture(const RValue& card, const fs::path& out)
 					uint8_t* d = &img[(static_cast<size_t>(y) * cw + x) * 4];
 					memcpy(d, s, 4);   // surface memory is RGBA
 				}
-			std::error_code ec; fs::create_directories(out.parent_path(), ec);
-			fs::path tmp = out; tmp += ".tmp";
-			ok = stbi_write_png(tmp.string().c_str(), cw, ch, 4, img.data(), cw * 4) != 0;
-			if (ok) { fs::rename(tmp, out, ec); ok = !ec; }
+			out.w = cw; out.h = ch; out.px = std::move(img);
+			ok = true;
 		}
 		GM_Builtin("buffer_delete", { buf });
 	});
 	return ok;
 }
 
-json RenderRun(const json& player, const json& deck, const json& traits, const std::string& picKey)
+// Saving a picture as PNG is the slow part, so it happens on a worker thread, away from the game.
+static bool SaveCardPicture(const CardPicture& p)
+{
+	std::error_code ec; fs::create_directories(p.file.parent_path(), ec);
+	fs::path tmp = p.file; tmp += ".tmp";
+	if (!stbi_write_png(tmp.string().c_str(), p.w, p.h, 4, p.px.data(), p.w * 4)) return false;
+	fs::rename(tmp, p.file, ec);
+	return !ec;
+}
+static fs::path PicturePath(const std::string& picKey, size_t i) { return g_ModDir / "cache" / "cards" / (picKey + "_" + std::to_string(i) + ".png"); }
+
+// pics receives the pictures that still have to be saved
+json RenderRun(const json& player, const json& deck, const json& traits, const std::string& picKey, std::vector<CardPicture>* pics = nullptr)
 {
 	CardListGuard keepCardList;
 	json out; out["cards"] = json::array(); out["traits"] = json::array();
@@ -675,13 +686,18 @@ json RenderRun(const json& player, const json& deck, const json& traits, const s
 			if (!w.value("info", "").empty()) o["info"] = w["info"];
 			o["with_traits"] = true;
 		}
-		if (!picKey.empty() && RV_Kind(cards[i]) == K_OBJECT)
+		if (!picKey.empty() && pics && RV_Kind(cards[i]) == K_OBJECT)
 		{
 			// the card exactly as the game draws it (kept on disk, so it is only drawn once)
-			fs::path pic = g_ModDir / "cache" / "cards" / (picKey + "_" + std::to_string(i) + ".png");
+			fs::path pic = PicturePath(picKey, i);
 			std::error_code ec;
 			bool have = fs::exists(pic, ec);
-			if (!have) { g_UseFakePlayer = havePlayer; have = DrawCardPicture(cards[i], pic); g_UseFakePlayer = false; }
+			if (!have)
+			{
+				CardPicture cp; cp.file = pic;
+				g_UseFakePlayer = havePlayer; have = DrawCardPicture(cards[i], cp); g_UseFakePlayer = false;
+				if (have) pics->push_back(std::move(cp));
+			}
 			if (have) o["image"] = pic.string();
 		}
 		out["cards"].push_back(o);
@@ -702,11 +718,15 @@ json RenderRun(const json& player, const json& deck, const json& traits, const s
 	return out;
 }
 
-// file-name key for a run's card pictures: changes whenever the run, the game build or the mod changes
+// Change this only when the way cards are read or drawn changes: it throws away every kept picture, and each run
+// is then prepared again the next time it is opened. (It is not the mod version, so updates keep the pictures.)
+static const char* kCardCacheFormat = "1.9.1";
+
+// file-name key for a run's card pictures: changes whenever the run or the game build changes
 static std::string PictureKey(const std::string& key, const json& player, const json& deck, const json& traits)
 {
 	std::error_code ec;
-	std::string all = key + "|" + player.dump() + "|" + deck.dump() + "|" + traits.dump() + "|" GRM_VERSION "|" +
+	std::string all = key + "|" + player.dump() + "|" + deck.dump() + "|" + traits.dump() + "|" + kCardCacheFormat + "|" +
 		std::to_string(fs::file_size(g_GameDir / "data.win", ec));
 	char b[32]; snprintf(b, sizeof b, "%016llx", (unsigned long long)std::hash<std::string>{}(all));
 	return b;
@@ -726,6 +746,35 @@ static void Cards_RequestRunLater(const std::string& key, const json& player, co
 	std::thread([key, player, deck, traits] { Sleep(500); Cards_RequestRun(key, player, deck, traits); }).detach();
 }
 
+// A prepared run (numbers, texts) is kept in cache/runs, next to its card pictures, so it is only built once.
+static fs::path RunCachePath(const std::string& picKey) { return g_ModDir / "cache" / "runs" / (picKey + ".json"); }
+static bool LoadPreparedRun(const std::string& picKey, size_t cards, size_t traits, json& out)
+{
+	std::ifstream f(RunCachePath(picKey), std::ios::binary);
+	if (!f) return false;
+	json j = json::parse(f, nullptr, false);
+	if (!j.is_object() || !j.contains("cards") || !j["cards"].is_array() || j["cards"].size() != cards ||
+		!j.contains("traits") || !j["traits"].is_array() || j["traits"].size() != traits) return false;
+	for (size_t i = 0; i < cards; i++)
+	{
+		if (!j["cards"][i].is_object()) return false;
+		fs::path pic = PicturePath(picKey, i);
+		std::error_code ec;
+		if (!fs::exists(pic, ec)) return false;
+		j["cards"][i]["image"] = pic.string();
+	}
+	out = std::move(j);
+	return true;
+}
+static void SavePreparedRun(const std::string& picKey, json r)
+{
+	for (auto& c : r["cards"]) { if (!c.is_object() || !c.contains("image")) return; c.erase("image"); }   // incomplete: build it again next time
+	std::error_code ec; fs::path file = RunCachePath(picKey), tmp = file; tmp += ".tmp";
+	fs::create_directories(file.parent_path(), ec);
+	{ std::ofstream o(tmp, std::ios::binary); o << r.dump(-1, ' ', false, json::error_handler_t::replace); if (!o) return; }
+	fs::rename(tmp, file, ec);
+}
+
 void Cards_RequestRun(const std::string& key, const json& player, const json& deck, const json& traits)
 {
 	{
@@ -733,16 +782,38 @@ void Cards_RequestRun(const std::string& key, const json& player, const json& de
 		if (g_RunRendered.count(key) || g_RenderPending[key]) return;
 		g_RenderPending[key] = true;
 	}
-	Hooks_QueueOnGameThread([key, player, deck, traits] {
+	std::string picKey = PictureKey(key, player, deck, traits);
+	{
+		json ready;
+		if (LoadPreparedRun(picKey, deck.size(), traits.size(), ready))
+		{
+			std::lock_guard<std::mutex> lk(g_RenderLock);
+			g_RunRendered[key] = std::move(ready);
+			g_RenderPending[key] = false;
+			return;
+		}
+	}
+	Hooks_QueueOnGameThread([key, player, deck, traits, picKey] {
 		// never build preview cards in the middle of a mod battle: try again once it's over
 		if (Battle_Active() || g_ModBattleBusy()) { Cards_RequestRunLater(key, player, deck, traits); return; }
 		json r;
-		bool ok = GM_Guarded([&] { r = RenderRun(player, deck, traits, PictureKey(key, player, deck, traits)); });
+		std::vector<CardPicture> pics;
+		uint64_t t0 = GetTickCount64();
+		bool ok = GM_Guarded([&] { r = RenderRun(player, deck, traits, picKey, &pics); });
 		if (!ok || !r.is_object()) { r = json::object(); r["cards"] = json::array(); r["traits"] = json::array(); }
-		std::lock_guard<std::mutex> lk(g_RenderLock);
-		g_RunRendered[key] = r;
-		g_RenderPending[key] = false;
-		Log("[cards] rebuilt run %s: %zu cards, %zu traits%s", key.c_str(), r["cards"].size(), r["traits"].size(), ok ? "" : " (fault)");
+		uint64_t gameMs = GetTickCount64() - t0;
+		std::thread([key, picKey, ok, gameMs, r = std::move(r), pics = std::move(pics)]() mutable {
+			uint64_t t1 = GetTickCount64();
+			size_t failed = 0;
+			for (auto& p : pics)
+				if (!SaveCardPicture(p)) { failed++; std::string f = p.file.string(); for (auto& c : r["cards"]) if (c.is_object() && c.value("image", "") == f) c.erase("image"); }
+			if (ok) SavePreparedRun(picKey, r);
+			Log("[cards] prepared run %s: %zu cards, %zu traits, %zu new pictures (%zu failed), game %llu ms, saving %llu ms%s", key.c_str(), r["cards"].size(), r["traits"].size(),
+				pics.size(), failed, (unsigned long long)gameMs, (unsigned long long)(GetTickCount64() - t1), ok ? "" : " (fault)");
+			std::lock_guard<std::mutex> lk(g_RenderLock);
+			g_RunRendered[key] = std::move(r);
+			g_RenderPending[key] = false;
+		}).detach();
 	});
 }
 

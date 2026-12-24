@@ -319,7 +319,13 @@ fs::path g_ScreenshotTarget;
 
 static std::string HeroKey(int hero)
 {
-	switch (hero) { case 0: return "rat"; case 1: return "bunny"; case 2: return "squirrel"; case 3: return "fay"; default: return ""; }
+	switch (hero) { case 0: return "rat"; case 1: return "bunny"; case 2: return "squirrel"; case 3: return "doe"; default: return ""; }
+}
+
+static std::string HeroNameOf(int hero)
+{
+	static const char* fallback[] = { "Ratagnan", "Mabel", "Zappy", "Fay" };
+	return Loc("hero_" + HeroKey(hero) + "_name", (hero >= 0 && hero < 4) ? fallback[hero] : "Hero " + std::to_string(hero));
 }
 
 static std::string SafeName(std::string s)
@@ -398,7 +404,7 @@ bool Runs_SaveCurrent(std::string& message)
 	json summary;
 	int hero = player.is_object() ? player.value("hero", -1) : -1;
 	summary["hero"] = hero;
-	summary["hero_name"] = Loc("hero_" + HeroKey(hero) + "_name", "Hero " + std::to_string(hero));
+	summary["hero_name"] = HeroNameOf(hero);
 	summary["alias"] = player.is_object() ? player.value("alias", "") : "";
 	summary["rank"] = player.is_object() ? player.value("rank", -1) : -1;
 	summary["deck_size"] = deck.is_array() ? deck.size() : 0;
@@ -427,22 +433,66 @@ bool Runs_SaveCurrent(std::string& message)
 	return true;
 }
 
+// Reading and parsing every run.json takes a moment, so parsed runs are kept and only changed files are read again.
+// Runs_Prewarm fills this on a background thread at startup.
+struct ParsedRun { fs::file_time_type time; uintmax_t size = 0; json data; };
+static std::mutex g_ParsedLock;
+static std::map<std::string, ParsedRun> g_Parsed;
+
+void Runs_Prewarm()
+{
+	std::thread([] { try { auto n = Runs_List().size(); Log("[runs] %zu saved runs read in the background", n); } catch (...) {} }).detach();
+}
+
 std::vector<SavedRun> Runs_List()
 {
+	std::lock_guard<std::mutex> lk(g_ParsedLock);
 	std::vector<SavedRun> out;
+	std::map<std::string, ParsedRun> keep;
 	std::error_code ec;
 	for (auto& e : fs::directory_iterator(g_RunsDir, ec))
 	{
 		if (!e.is_directory()) continue;
-		std::ifstream f(e.path() / "run.json");
-		if (!f) continue;
-		json j = json::parse(f, nullptr, false);
-		if (j.is_discarded()) continue;
-		out.push_back({ e.path(), j, e.path().filename().string() });
+		fs::path file = e.path() / "run.json";
+		std::error_code e1, e2;
+		auto time = fs::last_write_time(file, e1);
+		auto size = fs::file_size(file, e2);
+		if (e1 || e2) continue;
+		std::string key = e.path().string();
+		auto it = g_Parsed.find(key);
+		if (it != g_Parsed.end() && it->second.time == time && it->second.size == size) keep[key] = std::move(it->second);
+		else
+		{
+			std::ifstream f(file);
+			if (!f) continue;
+			json j = json::parse(f, nullptr, false);
+			if (j.is_discarded()) continue;
+			keep[key] = { time, size, std::move(j) };
+		}
+		out.push_back({ e.path(), keep[key].data, e.path().filename().string() });
 	}
+	g_Parsed.swap(keep);
 	std::sort(out.begin(), out.end(), [](const SavedRun& a, const SavedRun& b) {
 		return a.data.value("saved_at", a.id) > b.data.value("saved_at", b.id); });
 	return out;
+}
+
+// Give a saved run a name of the player's choosing (empty = back to the default). Written to run.json.
+bool Runs_Rename(SavedRun& r, const std::string& name)
+{
+	std::ifstream f(r.dir / "run.json");
+	json j = json::parse(f, nullptr, false);
+	f.close();
+	if (j.is_discarded() || !j.is_object()) return false;
+	if (name.empty()) j.erase("name"); else j["name"] = name;
+	std::error_code ec;
+	fs::path tmp = r.dir / "run.json.tmp";
+	{ std::ofstream o(tmp); if (!o) return false; o << j.dump(1); if (!o) return false; }
+	fs::rename(tmp, r.dir / "run.json", ec);
+	if (ec) return false;
+	r.data = j;
+	Log("[runs] renamed %s to \"%s\"", r.dir.filename().string().c_str(), name.c_str());
+	return true;
 }
 
 bool Runs_Delete(const SavedRun& r)
@@ -498,7 +548,7 @@ void Runs_ImportArchive()
 		int hero = save.contains("player") ? save["player"].value("hero", -1) : -1;
 		json summary;
 		summary["hero"] = hero;
-		summary["hero_name"] = Loc("hero_" + HeroKey(hero) + "_name", "Hero " + std::to_string(hero));
+		summary["hero_name"] = HeroNameOf(hero);
 		summary["source"] = "archive";
 		run["summary"] = summary;
 		fs::create_directories(dst, ec);

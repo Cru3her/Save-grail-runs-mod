@@ -38,6 +38,8 @@ static bool g_Failed = false;
 // ------------------------------------------------------------------ textures
 static std::unordered_map<std::string, Tex> g_Tex;
 
+bool Tex_IsLoaded(const fs::path& p) { return g_Tex.count(p.string()) > 0; }
+
 Tex Tex_GetAbs(const fs::path& p)
 {
 	std::string key = p.string();

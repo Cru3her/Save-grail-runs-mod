@@ -3,10 +3,10 @@
 An unofficial, fan-made mod for [Grail](https://store.steampowered.com/app/3597200/Grail/) by Sokpop Collective. Not made or supported by Sokpop.
 
 - **Save run** on the run-end screen: keeps the whole deck (levels, enchantments, stickers, permanent boosts), traits, stats and a screenshot.
-- **Saved runs** on the main menu: browse every saved run with the numbers the game itself would show. Runs that beat the Dark Desire get a golden grail badge.
+- **Saved runs** on the main menu: browse every saved run with the numbers the game itself would show. Runs that beat the Dark Desire get a golden grail badge. Give any run your own name, and use the drop-down to list only one hero's runs.
 - **Deck battles**: pick any two saved decks and watch them fight on the game's real battle screen, with the game's own rules. Battles are fully offline. While one runs, the mod blocks saves, achievements, coins, rewards and every server message, then puts the game back exactly as it was.
 
-Made for Grail v1.2.1 (Windows, Steam). Players: download the release zip, run `INSTALL.bat`, start Grail. See `GrailRunsMod/README.txt` in the release for details.
+Made for Grail v1.5.0 (Windows, Steam). Players: download the release zip, run `INSTALL.bat`, start Grail. See `GrailRunsMod/README.txt` in the release for details.
 
 ## No game files included
 The mod ships none of Grail's art or fonts. On first start it builds the pictures it needs from the player's own `data.win` (`src/assets.cpp`), and rebuilds them after a game update.

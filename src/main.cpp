@@ -155,8 +155,8 @@ static bool GameLooksCompatible()
 	for (auto n : need) if (!GM_FindScript(n)) { Log("[compat] the game no longer has %s", n); ok = false; }
 	std::error_code ec;
 	auto exeSize = fs::file_size(g_GameDir / "grail.exe", ec);
-	if (exeSize != 25127936ull)
-		Log("[compat] this is a different Grail build than the mod was made for (v1.2.1). If anything misbehaves, "
+	if (exeSize != 26036736ull)
+		Log("[compat] this is a different Grail build than the mod was made for (v1.5.0). If anything misbehaves, "
 			"create an empty file named \"disabled\" in the GrailRunsMod folder and wait for an updated mod.");
 	return ok;
 }
@@ -176,6 +176,7 @@ static DWORD WINAPI InitThread(LPVOID)
 	if (!GameLooksCompatible()) { Log("this Grail version does not match the mod - mod switched off"); return 0; }
 	if (!Hooks_Install()) { Log("required hooks missing (game updated?) - mod disabled"); return 0; }
 	SaveCache_Start();
+	Runs_Prewarm();
 	Assets_Ensure();
 	if (!Overlay_Install()) Log("overlay unavailable - buttons will not show");
 	Log("init complete");

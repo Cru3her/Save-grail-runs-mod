@@ -114,6 +114,13 @@ static Tex Sprite(const std::string& name)
 	return it == g_SpriteIndex.end() ? Tex{} : Tex_Get(it->second);
 }
 static Tex UI(const std::string& name, int frame = 0) { return Tex_Get("ui/" + name + "_" + std::to_string(frame) + ".png"); }
+// the game draws its own cursor underneath anything the mod draws, so draw it again on top
+static void DrawGameCursor()
+{
+	Tex cur = UI("sUICursor", 0);
+	ImVec2 m = ImGui::GetIO().MousePos;
+	if (cur.srv && m.x > -1000) ImGui::GetForegroundDrawList()->AddImage(TID(cur), ImVec2(m.x - 4 * S, m.y - 4 * S), ImVec2(m.x + 19 * S, m.y + 19 * S));
+}
 
 // did this run beat the Dark Desire (the end screen said "Victory")?
 static bool BeatDarkDesire(const json& run)
@@ -233,8 +240,12 @@ static bool DebugFlag(const char* name) { (void)name; return GRM_DEBUG_FILE(name
 // ------------------------------------------------------------------ run helpers
 static const char* kRanks[] = { "peasant","citizen","squire","soldier","knight","liege","noble","royal","monarch","saint","deity" };
 static std::string RankName(int r) { return (r >= 0 && r < 11) ? Loc(std::string("rank_") + kRanks[r] + "_name", "Rank " + std::to_string(r)) : "-"; }
-static std::string HeroKey(int h) { switch (h) { case 0: return "rat"; case 1: return "bunny"; case 2: return "squirrel"; case 3: return "fay"; } return ""; }
-static std::string HeroName(int h) { return Loc("hero_" + HeroKey(h) + "_name", "Hero " + std::to_string(h)); }
+static std::string HeroKey(int h) { switch (h) { case 0: return "rat"; case 1: return "bunny"; case 2: return "squirrel"; case 3: return "doe"; } return ""; }
+static std::string HeroName(int h)
+{
+	static const char* fallback[] = { "Ratagnan", "Mabel", "Zappy", "Fay" };
+	return Loc("hero_" + HeroKey(h) + "_name", (h >= 0 && h < 4) ? fallback[h] : "Hero " + std::to_string(h));
+}
 static Tex HeroPortrait(int h)
 {
 	switch (h) { case 0: return Sprite("sPortraitCharacterMouse1"); case 1: return Sprite("sPortraitCharacterBunny1");
@@ -595,8 +606,20 @@ static float FlowTokens(ImDrawList* dl, const std::vector<Tok>& toks, ImVec2 p, 
 constexpr float kPicAspect = 1.32f;   // height / width of the card pictures (the game draws cards 5:6, we keep 76% x 83.5% of that)
 static void DrawCardPicture(ImDrawList* dl, const std::string& file, ImVec2 a, float w, bool hovered)
 {
-	Tex t = Tex_GetAbs(file);
 	float h = w * kPicAspect;
+	// reading a picture takes several milliseconds, so a big deck fills in over a few frames instead of freezing
+	static uint64_t frame = 0; static double spent = 0;
+	uint64_t now = static_cast<uint64_t>(ImGui::GetFrameCount());
+	if (now != frame) { frame = now; spent = 0; }
+	if (!ImGui::IsRectVisible(a, ImVec2(a.x + w, a.y + h))) return;
+	if (!Tex_IsLoaded(file))
+	{
+		if (spent > 10) { dl->AddRectFilled(ImVec2(a.x + w * 0.06f, a.y + h * 0.06f), ImVec2(a.x + w * 0.94f, a.y + h * 0.94f), IM_COL32(60, 54, 96, 255), Ls(8)); return; }
+		LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+		Tex_GetAbs(file);
+		QueryPerformanceCounter(&t1); spent += 1000.0 * (t1.QuadPart - t0.QuadPart) / f.QuadPart;
+	}
+	Tex t = Tex_GetAbs(file);
 	float lift = hovered ? -w * 0.05f : 0;
 	if (t.srv) ImageFit(dl, t, ImVec2(a.x, a.y + lift), ImVec2(a.x + w, a.y + h + lift));
 }
@@ -761,11 +784,90 @@ static void StatRow(ImDrawList* dl, ImVec2 p, const char* icon, const std::strin
 	Text(dl, g_FontTitle, TitlePx(12), ImVec2(p.x + Ls(250), p.y), C_INK, value, 2);
 }
 
+// ------------------------------------------------------------------ settings (GrailRunsMod\settings.json)
+static json SettingsLoad()
+{
+	std::ifstream f(g_ModDir / "settings.json");
+	json j = json::parse(f, nullptr, false);
+	return j.is_object() ? j : json::object();
+}
+static void SettingsSet(const std::string& key, const json& value)
+{
+	json j = SettingsLoad(); j[key] = value;
+	std::ofstream(g_ModDir / "settings.json") << j.dump();
+}
+
+// a name the player gave the run (Rename), or empty
+static std::string CustomName(const SavedRun& r)
+{
+	auto it = r.data.find("name");
+	return it != r.data.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
+// ------------------------------------------------------------------ hero filter
+static constexpr int kHeroes = 4;
+static int g_HeroFilter = -1;          // -1 = all heroes, otherwise only this hero's runs (kept until the game closes)
+static bool g_HeroMenu = false;        // the drop-down is open
+static bool g_ListToTop = false;
+static std::vector<int> g_RunHero;     // hero of each entry in g_Runs
+static std::vector<RunView> g_Views;   // the same runs, ready to draw (building one copies a lot, so not every frame)
+static RunView g_Detail;               // the run whose page is open, with the game's own cards
+static fs::path g_DetailDir;
+static void ReloadRuns()
+{
+	g_Runs = Runs_List();              // newest first
+	g_RunHero.clear(); g_Views.clear(); g_DetailDir.clear();
+	for (auto& r : g_Runs) { g_Views.push_back(MakeView(r.data)); g_RunHero.push_back(static_cast<int>(Num(g_Views.back().player, "hero", -1))); }
+}
+static std::vector<int> ShownRuns()    // indexes into g_Runs that pass the filter, newest first
+{
+	std::vector<int> out;
+	for (int i = 0; i < static_cast<int>(g_Runs.size()); i++)
+		if (g_HeroFilter < 0 || (i < static_cast<int>(g_RunHero.size()) && g_RunHero[i] == g_HeroFilter)) out.push_back(i);
+	return out;
+}
+
+// ------------------------------------------------------------------ renaming
+static bool g_Renaming = false;
+static std::string g_RenameBuf;
+static constexpr size_t kMaxName = 32;
+// Typing into the name box. Returns 1 = Enter (save), -1 = Escape (cancel), 0 = still typing.
+static int RenameTyping()
+{
+	ImGuiIO& io = ImGui::GetIO();
+	for (ImWchar c : io.InputQueueCharacters)
+		if (c >= 32 && c < 127 && g_RenameBuf.size() < kMaxName) g_RenameBuf += static_cast<char>(c);
+	io.InputQueueCharacters.resize(0);
+	if (ImGui::IsKeyPressed(ImGuiKey_Backspace) && !g_RenameBuf.empty())
+	{
+		if (io.KeyCtrl) { while (!g_RenameBuf.empty() && g_RenameBuf.back() == ' ') g_RenameBuf.pop_back(); while (!g_RenameBuf.empty() && g_RenameBuf.back() != ' ') g_RenameBuf.pop_back(); }
+		else g_RenameBuf.pop_back();
+	}
+	if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) return 1;
+	if (ImGui::IsKeyPressed(ImGuiKey_Escape)) return -1;
+	return 0;
+}
+static void FinishRename(bool save)
+{
+	if (save && g_Sel >= 0 && g_Sel < (int)g_Runs.size())
+	{
+		std::string n = g_RenameBuf;
+		while (!n.empty() && n.back() == ' ') n.pop_back();
+		while (!n.empty() && n.front() == ' ') n.erase(n.begin());
+		Runs_Rename(g_Runs[g_Sel], n);
+		UI_PlaySound("snd_menu_switch");
+	}
+	else UI_PlaySound("snd_menu_close");
+	g_Renaming = false;
+}
+
 static std::string ShortLabel(const RunView& v, const SavedRun& r)
 {
 	int hero = static_cast<int>(Num(v.player, "hero"));
 	std::string when = r.data.value("saved_at", "");          // "2026-10-26 15:44:22"
 	std::string md = when.size() >= 10 ? std::to_string(std::stoi(when.substr(5, 2))) + "/" + std::to_string(std::stoi(when.substr(8, 2))) : "";
+	std::string custom = CustomName(r);
+	if (!custom.empty()) return custom;
 	return HeroName(hero) + (md.empty() ? "" : " " + md);
 }
 
@@ -799,18 +901,50 @@ static void StartBattle()
 
 static void OpenBrowser()
 {
+	uint64_t t0 = GetTickCount64();
 	Runs_ImportArchive();
-	g_Runs = Runs_List();
+	g_Sel = -1; g_Pick.clear(); g_Renaming = false; g_HeroMenu = false;
+	ReloadRuns();
 	g_Sel = -1; g_View = 0; g_ConfirmDelete = false; g_PinnedCard = -1;
 	g_BattleMode = false; g_Pick.clear();
 	g_Open = true;
-	// let the game rebuild every run's cards and traits in the background, so opening any of them is instant
-	for (auto& r : g_Runs) { RunView v = MakeView(r.data); AttachRendered(v, r); }
+	// a run's cards are only prepared when its page is opened (and then kept on disk)
+	Log("[ui] browser opened: %zu runs in %llu ms", g_Runs.size(), (unsigned long long)(GetTickCount64() - t0));
+}
+
+// Drop-down that picks whose runs are listed. Drawn over the tiles, so it goes last.
+static void DrawHeroMenu(ImVec2 a, ImVec2 b)
+{
+	ImDrawList* dl = ImGui::GetForegroundDrawList();
+	ImVec2 m = ImGui::GetIO().MousePos;
+	float rowH = Ls(40), pad = Ls(6);
+	ImVec2 ma(a.x, b.y + Ls(6)), mb(b.x, ma.y + pad * 2 + rowH * (kHeroes + 1));
+	dl->AddRectFilled(ImVec2(ma.x + Ls(4), ma.y + Ls(5)), ImVec2(mb.x + Ls(4), mb.y + Ls(5)), IM_COL32(0, 0, 0, 90), Ls(8));
+	dl->AddRectFilled(ma, mb, C_PARCH, Ls(8));
+	dl->AddRect(ma, mb, C_INK, Ls(8), 0, Ls(2.5f));
+	bool click = ImGui::IsMouseClicked(0);
+	for (int h = -1; h < kHeroes; h++)
+	{
+		ImVec2 ra(ma.x + pad, ma.y + pad + rowH * (h + 1)), rb(mb.x - pad, ra.y + rowH);
+		bool hov = m.x >= ra.x && m.x < rb.x && m.y >= ra.y && m.y < rb.y;
+		if (hov || h == g_HeroFilter) dl->AddRectFilled(ra, rb, hov ? IM_COL32(255, 240, 210, 255) : C_PARCH_DARK, Ls(5));
+		if (hov) dl->AddRect(ra, rb, C_GOLD, Ls(5), 0, Ls(2));
+		int count = h < 0 ? static_cast<int>(g_Runs.size()) : static_cast<int>(std::count(g_RunHero.begin(), g_RunHero.end(), h));
+		float cy = (ra.y + rb.y) / 2;
+		if (h >= 0) ImageFit(dl, HeroPortrait(h), ImVec2(ra.x + Ls(4), ra.y + Ls(3)), ImVec2(ra.x + Ls(38), rb.y - Ls(3)));
+		Text(dl, g_FontTitle, TitlePx(12), ImVec2(ra.x + Ls(h < 0 ? 10 : 46), cy), C_INK, h < 0 ? "All heroes" : HeroName(h));
+		Text(dl, g_FontBody, BodyPx(10), ImVec2(rb.x - Ls(8), cy), C_INK_SOFT, std::to_string(count), 2);
+		HoverSound("herorow" + std::to_string(h), hov);
+		if (hov && click) { g_HeroFilter = h; g_HeroMenu = false; g_ListToTop = true; UI_PlaySound("snd_menu_switch"); return; }
+	}
+	bool inside = m.x >= ma.x && m.x < mb.x && m.y >= ma.y && m.y < mb.y;
+	if (click && !inside) g_HeroMenu = false;
 }
 
 static void DrawRunList(ImDrawList* dl, ImVec2 pa, ImVec2 pb)
 {
-	Text(dl, g_FontTitle, TitlePx(15), ImVec2((pa.x + pb.x) / 2, pa.y + Ls(32)), C_INK, g_Runs.empty() ? "No saved runs yet" : std::to_string(g_Runs.size()) + (g_Runs.size() == 1 ? " saved run" : " saved runs"), 1);
+	std::vector<int> shown = ShownRuns();
+	Text(dl, g_FontTitle, TitlePx(15), ImVec2((pa.x + pb.x) / 2, pa.y + Ls(32)), C_INK, g_Runs.empty() ? "No saved runs yet" : std::to_string(shown.size()) + (g_HeroFilter < 0 ? " saved" : " " + HeroName(g_HeroFilter)) + (shown.size() == 1 ? " run" : " runs"), 1);
 	if (g_Runs.empty())
 	{
 		Text(dl, g_FontBody, BodyPx(11), ImVec2((pa.x + pb.x) / 2, pa.y + Ls(90)), C_INK_SOFT, "Finish a run and press \"Save run\" on the end screen.", 1);
@@ -839,19 +973,33 @@ static void DrawRunList(ImDrawList* dl, ImVec2 pa, ImVec2 pb)
 	}
 	if (!g_BattleMode && !g_BattleMsg.empty())
 		Text(dl, g_FontBody, BodyPx(10), ImVec2((pa.x + pb.x) / 2, pa.y + Ls(58)), C_INK_SOFT, g_BattleMsg, 1);
+	// hero filter
+	ImVec2 fb(pb.x - Ls(20), pa.y + Ls(58)), fa(fb.x - Ls(210), pa.y + Ls(22));
+	bool menuWasOpen = g_HeroMenu;     // while it is open, clicks belong to it and not to the tiles underneath
+	bool toggled = GrailButton(dl, "herofilter", fa, fb, g_HeroFilter < 0 ? "All heroes" : HeroName(g_HeroFilter), BTN_CREAM);
+	{
+		float ax = fb.x - Ls(20), ay = (fa.y + fb.y) / 2, d = Ls(5);
+		if (menuWasOpen) dl->AddTriangleFilled(ImVec2(ax - d, ay + d * 0.6f), ImVec2(ax + d, ay + d * 0.6f), ImVec2(ax, ay - d * 0.7f), C_INK);
+		else dl->AddTriangleFilled(ImVec2(ax - d, ay - d * 0.6f), ImVec2(ax + d, ay - d * 0.6f), ImVec2(ax, ay + d * 0.7f), C_INK);
+	}
+	if (shown.empty())
+		Text(dl, g_FontBody, BodyPx(11), ImVec2((pa.x + pb.x) / 2, pa.y + Ls(120)), C_INK_SOFT, "No saved " + HeroName(g_HeroFilter) + " runs yet.", 1);
 	ImGui::SetCursorScreenPos(ImVec2(pa.x + Ls(20), pa.y + Ls(78)));
 	ImGui::BeginChild("##runlist", ImVec2(pb.x - pa.x - Ls(40), pb.y - pa.y - Ls(98)), 0, ImGuiWindowFlags_NoBackground);
+	if (g_ListToTop) { ImGui::SetScrollY(0); g_ListToTop = false; }
 	ImDrawList* cdl = ImGui::GetWindowDrawList();
 	float tileW = Ls(350), tileH = Ls(150), gap = Ls(18);
 	int cols = std::max(1, static_cast<int>((ImGui::GetContentRegionAvail().x + gap) / (tileW + gap)));
 	ImVec2 origin = ImGui::GetCursorScreenPos();
-	for (size_t i = 0; i < g_Runs.size(); i++)
+	for (size_t n = 0; n < shown.size(); n++)
 	{
-		int col = static_cast<int>(i) % cols, row = static_cast<int>(i) / cols;
+		size_t i = static_cast<size_t>(shown[n]);
+		int col = static_cast<int>(n) % cols, row = static_cast<int>(n) / cols;
 		ImVec2 a(origin.x + col * (tileW + gap), origin.y + row * (tileH + gap));
 		ImVec2 b(a.x + tileW, a.y + tileH);
-		RunView v = MakeView(g_Runs[i].data);
-		bool hov = ImGui::IsMouseHoveringRect(a, b) && ImGui::IsWindowHovered();
+		if (!ImGui::IsRectVisible(a, b)) continue;   // scrolled out of sight
+		const RunView& v = g_Views[i];
+		bool hov = !menuWasOpen && ImGui::IsMouseHoveringRect(a, b) && ImGui::IsWindowHovered();
 		int pickNo = 0;
 		for (size_t q = 0; q < g_Pick.size(); q++) if (g_Pick[q] == static_cast<int>(i)) pickNo = static_cast<int>(q) + 1;
 		bool lit = hov || pickNo > 0;
@@ -866,7 +1014,13 @@ static void DrawRunList(ImDrawList* dl, ImVec2 pa, ImVec2 pb)
 		if (BeatDarkDesire(g_Runs[i].data)) GrailBadge(cdl, pa2, pb2, 40);
 		float tx = a.x + Ls(122);
 		std::string alias = v.player.value("alias", "");
-		Text(cdl, g_FontTitle, TitlePx(14), ImVec2(tx, a.y + Ls(24)), C_INK, (alias.empty() ? HeroName(hero) : alias));
+		std::string custom = CustomName(g_Runs[i]);
+		{
+			std::string t = !custom.empty() ? custom : (alias.empty() ? HeroName(hero) : alias);
+			float em = 14, room = b.x - tx - Ls(pickNo ? 44 : 12);
+			while (em > 9 && TextSize(g_FontTitle, TitlePx(em), t).x > room) em -= 0.5f;
+			Text(cdl, g_FontTitle, TitlePx(em), ImVec2(tx, a.y + Ls(24)), C_INK, t);
+		}
 		Text(cdl, g_FontBody, BodyPx(10), ImVec2(tx, a.y + Ls(46)), C_INK_SOFT, HeroName(hero) + "  -  " + RankName(static_cast<int>(Num(v.player, "rank"))));
 		Text(cdl, g_FontBody, BodyPx(9), ImVec2(tx, a.y + Ls(64)), C_INK_SOFT, g_Runs[i].data.value("saved_at", g_Runs[i].id));
 		// stats
@@ -908,33 +1062,44 @@ static void DrawRunList(ImDrawList* dl, ImVec2 pa, ImVec2 pb)
 			else { g_Sel = static_cast<int>(i); g_View = 0; g_PinnedCard = -1; g_ConfirmDelete = false; UI_PlaySound("snd_menu_settingsopen1"); }
 		}
 	}
-	int rows = (static_cast<int>(g_Runs.size()) + cols - 1) / cols;
+	int rows = (static_cast<int>(shown.size()) + cols - 1) / cols;
 	ImGui::Dummy(ImVec2(cols * (tileW + gap), rows * (tileH + gap)));
 	ImGui::EndChild();
+	if (toggled) g_HeroMenu = !menuWasOpen;
+	else if (menuWasOpen) DrawHeroMenu(fa, fb);
 }
 
 static void DrawRunDetail(ImDrawList* dl, ImVec2 pa, ImVec2 pb)
 {
 	SavedRun& r = g_Runs[g_Sel];
-	RunView v = MakeView(r.data);
-	AttachRendered(v, r);
+	if (g_DetailDir != r.dir || g_Detail.loading)
+	{
+		g_Detail = g_Views[g_Sel];
+		g_DetailDir = r.dir;
+		AttachRendered(g_Detail, r);
+	}
+	const RunView& v = g_Detail;
 	int hero = static_cast<int>(Num(v.player, "hero"));
 	// header
-	if (GrailButton(dl, "back", ImVec2(pa.x + Ls(18), pa.y + Ls(16)), ImVec2(pa.x + Ls(128), pa.y + Ls(52)), "Back", BTN_CREAM, true, nullptr, 0, "snd_menu_close")) { g_Sel = -1; return; }
+	if (GrailButton(dl, "back", ImVec2(pa.x + Ls(18), pa.y + Ls(16)), ImVec2(pa.x + Ls(128), pa.y + Ls(52)), "Back", BTN_CREAM, true, nullptr, 0, "snd_menu_close")) { g_Sel = -1; g_Renaming = false; return; }
 	// previous / next run without going back to the list
 	{
 		float bx2 = pa.x + Ls(128);
-		int n = static_cast<int>(g_Runs.size());
-		bool canPrev = g_Sel > 0, canNext = g_Sel < n - 1;
+		// steps through the runs the list is showing (only one hero's when filtered)
+		std::vector<int> shown = ShownRuns();
+		auto at = std::find(shown.begin(), shown.end(), g_Sel);
+		if (at == shown.end()) { shown.clear(); for (int i = 0; i < static_cast<int>(g_Runs.size()); i++) shown.push_back(i); at = shown.begin() + g_Sel; }
+		int pos = static_cast<int>(at - shown.begin()), n = static_cast<int>(shown.size());
+		bool canPrev = pos > 0, canNext = pos < n - 1;
 		bool goPrev = ArrowButton(dl, "prevrun", ImVec2(bx2 + Ls(34), pa.y + Ls(34)), Ls(40), true, canPrev);
-		Text(dl, g_FontTitle, TitlePx(11), ImVec2(bx2 + Ls(82), pa.y + Ls(35)), C_INK_SOFT, std::to_string(g_Sel + 1) + " / " + std::to_string(n), 1);
+		Text(dl, g_FontTitle, TitlePx(11), ImVec2(bx2 + Ls(82), pa.y + Ls(35)), C_INK_SOFT, std::to_string(pos + 1) + " / " + std::to_string(n), 1);
 		bool goNext = ArrowButton(dl, "nextrun", ImVec2(bx2 + Ls(130), pa.y + Ls(34)), Ls(40), false, canNext);
-		if (!g_ConfirmDelete && ImGui::IsKeyPressed(ImGuiKey_LeftArrow) && canPrev) { goPrev = true; UI_PlaySound("snd_menu_switch"); }
-		if (!g_ConfirmDelete && ImGui::IsKeyPressed(ImGuiKey_RightArrow) && canNext) { goNext = true; UI_PlaySound("snd_menu_switch"); }
+		if (!g_ConfirmDelete && !g_Renaming && ImGui::IsKeyPressed(ImGuiKey_LeftArrow) && canPrev) { goPrev = true; UI_PlaySound("snd_menu_switch"); }
+		if (!g_ConfirmDelete && !g_Renaming && ImGui::IsKeyPressed(ImGuiKey_RightArrow) && canNext) { goNext = true; UI_PlaySound("snd_menu_switch"); }
 		if ((goPrev && canPrev) || (goNext && canNext))
 		{
-			g_Sel += goPrev ? -1 : 1;
-			g_PinnedCard = -1; g_ConfirmDelete = false;
+			g_Sel = shown[pos + (goPrev && canPrev ? -1 : 1)];
+			g_PinnedCard = -1; g_ConfirmDelete = false; g_Renaming = false;
 			if (g_View == 1 && !fs::exists(g_Runs[g_Sel].dir / "screenshot.png")) g_View = 0;
 			ImGui::SetScrollY(0);
 			return;
@@ -952,11 +1117,46 @@ static void DrawRunDetail(ImDrawList* dl, ImVec2 pa, ImVec2 pb)
 	tab("All data", 2, 110);
 	if (hasShot) tab("Screenshot", 1, 130);
 	tab("Deck", 0, 90);
-	if (GrailButton(dl, "delete", ImVec2(bx - Ls(100), pa.y + Ls(16)), ImVec2(bx, pa.y + Ls(52)), "Delete", BTN_BROWN, true, nullptr, 0, "snd_menu_settingsopen1")) g_ConfirmDelete = true;
+	if (GrailButton(dl, "delete", ImVec2(bx - Ls(100), pa.y + Ls(16)), ImVec2(bx, pa.y + Ls(52)), "Delete", BTN_BROWN, true, nullptr, 0, "snd_menu_settingsopen1")) { g_ConfirmDelete = true; g_Renaming = false; }
+	bx -= Ls(108);
+	if (!g_Renaming && GrailButton(dl, "rename", ImVec2(bx - Ls(110), pa.y + Ls(16)), ImVec2(bx, pa.y + Ls(52)), "Rename", BTN_CREAM, true, nullptr, 0, "snd_menu_settingsopen1"))
+	{
+		g_Renaming = true;
+		g_RenameBuf = CustomName(r);
+		if (g_RenameBuf.empty()) g_RenameBuf = ShortLabel(v, r);
+		if (g_RenameBuf.size() > kMaxName) g_RenameBuf.resize(kMaxName);
+		ImGui::GetIO().InputQueueCharacters.resize(0);
+	}
+	std::string custom = CustomName(r);
+	if (g_Renaming)
+	{
+		// name box over the title: type, Enter to save, Escape to cancel
+		float left = pa.x + Ls(300), right = bx - Ls(110) + Ls(110), top = pa.y + Ls(14);
+		ImVec2 oa(right - Ls(70), top + Ls(2)), ob(right, top + Ls(38));
+		ImVec2 ca2(oa.x - Ls(96), top + Ls(2)), cb2(oa.x - Ls(8), top + Ls(38));
+		ImVec2 fa(left, top), fb(ca2.x - Ls(10), top + Ls(40));
+		dl->AddRectFilled(fa, fb, IM_COL32(255, 248, 232, 255), Ls(6));
+		dl->AddRect(fa, fb, C_GOLD, Ls(6), 0, Ls(3));
+		bool caret = fmod(ImGui::GetTime(), 1.0) < 0.6;
+		std::string shown = g_RenameBuf.empty() ? std::string() : g_RenameBuf;
+		float em = 15;
+		while (em > 9 && TextSize(g_FontTitle, TitlePx(em), shown + "_").x > (fb.x - fa.x) - Ls(20)) em -= 0.5f;
+		Text(dl, g_FontTitle, TitlePx(em), ImVec2(fa.x + Ls(10), (fa.y + fb.y) / 2), C_INK, shown);
+		float tw = TextSize(g_FontTitle, TitlePx(em), shown).x;
+		if (caret) dl->AddRectFilled(ImVec2(fa.x + Ls(12) + tw, fa.y + Ls(9)), ImVec2(fa.x + Ls(14) + tw, fb.y - Ls(9)), C_INK);
+		if (g_RenameBuf.empty()) Text(dl, g_FontBody, BodyPx(9), ImVec2(fa.x + Ls(20), (fa.y + fb.y) / 2), C_INK_SOFT, "empty = default name");
+		Text(dl, g_FontBody, BodyPx(8.5f), ImVec2((fa.x + fb.x) / 2, fb.y + Ls(10)), C_INK_SOFT, "Enter to save  -  Esc to cancel", 1);
+		bool ok = GrailButton(dl, "renameok", oa, ob, "Save", BTN_GOLD, true, nullptr, 0, nullptr);
+		bool cancel = GrailButton(dl, "renamecancel", ca2, cb2, "Cancel", BTN_CREAM, true, nullptr, 0, nullptr);
+		int typed = RenameTyping();
+		if (ok || typed == 1) FinishRename(true);
+		else if (cancel || typed == -1) FinishRename(false);
+	}
+	else
 	{
 		// title between the arrows and the buttons, shrunk to fit
 		float left = pa.x + Ls(300), right = bx - Ls(112), mid = (left + right) / 2, room = right - left;
-		std::string title = (alias.empty() ? HeroName(hero) : alias) + "  -  " + HeroName(hero);
+		std::string title = !custom.empty() ? custom + "  -  " + HeroName(hero) : (alias.empty() ? HeroName(hero) : alias) + "  -  " + HeroName(hero);
 		float em = 17;
 		while (em > 9 && TextSize(g_FontTitle, TitlePx(em), title).x > room) em -= 0.5f;
 		Text(dl, g_FontTitle, TitlePx(em), ImVec2(mid, pa.y + Ls(32)), C_INK, title, 1);
@@ -1100,7 +1300,7 @@ static void DrawDeleteConfirm()
 	Text(dl, g_FontBody, BodyPx(10), ImVec2((a.x + b.x) / 2, a.y + Ls(70)), C_INK_SOFT, "It will be removed from Saved runs for good.", 1);
 	if (GrailButton(dl, "delyes", L(480, 370), L(630, 410), "Delete", BTN_BROWN, true, nullptr, 0, "snd_menu_close"))
 	{
-		Runs_Delete(g_Runs[g_Sel]); g_Runs = Runs_List(); g_Sel = -1; g_ConfirmDelete = false; return;
+		Runs_Delete(g_Runs[g_Sel]); g_Sel = -1; g_Pick.clear(); ReloadRuns(); g_ConfirmDelete = false; return;
 	}
 	if (GrailButton(dl, "delno", L(650, 370), L(800, 410), "Keep", BTN_CREAM)) g_ConfirmDelete = false;
 	else if (ImGui::IsKeyPressed(ImGuiKey_Escape)) { g_ConfirmDelete = false; UI_PlaySound("snd_menu_close"); }
@@ -1132,8 +1332,9 @@ static void DrawBrowser(float cw, float ch)
 	Ribbon(dl, L(530, 10), L(750, 50), "Saved runs", 16);
 	// close
 	bool closeClicked = GrailButton(dl, "close", L(1150, 40), L(1226, 74), "Close", BTN_CREAM, true, nullptr, 0, "snd_menu_close");
-	bool esc = !g_ConfirmDelete && ImGui::IsKeyPressed(ImGuiKey_Escape);
+	bool esc = !g_ConfirmDelete && !g_Renaming && ImGui::IsKeyPressed(ImGuiKey_Escape);
 	if (esc) UI_PlaySound("snd_menu_close");
+	if (esc && g_HeroMenu) { g_HeroMenu = false; esc = false; }   // Escape closes the drop-down first
 	if (closeClicked || esc)
 	{
 		Log("[ui] browser closed (frame %llu)", (unsigned long long)g_Frame.load());
@@ -1207,7 +1408,7 @@ void UI_Frame(float cw, float ch)
 		{
 			picked = true;
 			std::ifstream pf(g_ModDir / "debug_battlepick"); std::string a, b; std::getline(pf, a); std::getline(pf, b);
-			g_Runs = Runs_List(); g_Pick.clear();
+			g_Pick.clear(); ReloadRuns();
 			for (const std::string& want : { a, b })
 				for (int i = 0; i < static_cast<int>(g_Runs.size()); i++)
 					if (!want.empty() && g_Runs[i].dir.filename().string().find(want) != std::string::npos) { g_Pick.push_back(i); break; }
@@ -1222,9 +1423,7 @@ void UI_Frame(float cw, float ch)
 	{
 		DrawBrowser(cw, ch);
 		// the game draws its own cursor underneath our screen, so draw it on top here
-		Tex cur = UI("sUICursor", 0);
-		ImVec2 m = ImGui::GetIO().MousePos;
-		if (cur.srv && m.x > -1000) ImGui::GetForegroundDrawList()->AddImage(TID(cur), ImVec2(m.x - 4 * S, m.y - 4 * S), ImVec2(m.x + 19 * S, m.y + 19 * S));
+		DrawGameCursor();
 		HoverFrameEnd();
 		return;
 	}
@@ -1267,9 +1466,8 @@ void UI_Frame(float cw, float ch)
 		if (!loaded)
 		{
 			loaded = true;
-			std::ifstream f(g_ModDir / "settings.json");
-			json j = json::parse(f, nullptr, false);
-			if (!j.is_discarded() && j.contains("menu_button_x")) pos = ImVec2(j["menu_button_x"].get<float>(), j["menu_button_y"].get<float>());
+			json j = SettingsLoad();
+			if (j.contains("menu_button_x")) pos = ImVec2(j["menu_button_x"].get<float>(), j["menu_button_y"].get<float>());
 		}
 		const float bw = 170, bh = 40;
 		ImGuiIO& io = ImGui::GetIO();
@@ -1285,8 +1483,7 @@ void UI_Frame(float cw, float ch)
 			if (!ImGui::IsMouseDown(ImGuiMouseButton_Right))
 			{
 				dragging = false;
-				json j; j["menu_button_x"] = pos.x; j["menu_button_y"] = pos.y;
-				std::ofstream f(g_ModDir / "settings.json"); f << j.dump();
+				SettingsSet("menu_button_x", pos.x); SettingsSet("menu_button_y", pos.y);
 			}
 		}
 		else if (clicked) { OpenBrowser(); }
@@ -1298,5 +1495,7 @@ void UI_Frame(float cw, float ch)
 		if (!shot && !g_ScreenshotRequested.load()) { shot = true; g_ScreenshotTarget = g_ModDir / "menu_layout.png"; g_ScreenshotRequested = true; }
 #endif
 	}
+	// over one of our buttons (Save run, Saved runs) the game's cursor would be hidden under the button
+	if (g_OverOurWidget.load()) DrawGameCursor();
 	HoverFrameEnd();
 }

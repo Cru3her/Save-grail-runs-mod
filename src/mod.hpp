@@ -22,7 +22,7 @@ using json = nlohmann::json;
 #define GRM_DEBUG_FILE(name) std::filesystem::exists(g_ModDir / (name))
 #endif
 bool Assets_Ensure();
-#define GRM_VERSION "1.8.2"
+#define GRM_VERSION "1.9.2"
 
 // ---------------------------------------------------------------- GameMaker runtime types
 struct RValue
@@ -136,7 +136,9 @@ struct SavedRun
 };
 bool Runs_SaveCurrent(std::string& message);        // game thread
 std::vector<SavedRun> Runs_List();
+void Runs_Prewarm();                                     // read them ahead of time on a background thread
 bool Runs_Delete(const SavedRun& r);
+bool Runs_Rename(SavedRun& r, const std::string& name);   // empty name = default
 void Runs_ImportArchive();                         // Documents\\GrailRuns\\runs (Run Archive script) -> saved runs
 extern std::atomic<bool> g_ScreenshotRequested;
 extern fs::path g_ScreenshotTarget;
@@ -150,6 +152,7 @@ bool UI_WantsInput();                               // modal open
 struct Tex { void* srv = nullptr; int w = 0, h = 0; };
 Tex Tex_Get(const std::string& relPath);            // relative to assets dir, cached
 Tex Tex_GetAbs(const fs::path& absPath);
+bool Tex_IsLoaded(const fs::path& absPath);
 struct ImFont;
 extern ImFont* g_FontTitle;
 extern ImFont* g_FontBody;
