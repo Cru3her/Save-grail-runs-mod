@@ -22,7 +22,7 @@ using json = nlohmann::json;
 #define GRM_DEBUG_FILE(name) std::filesystem::exists(g_ModDir / (name))
 #endif
 bool Assets_Ensure();
-#define GRM_VERSION "1.9.2"
+#define GRM_VERSION "1.9.3"
 
 // ---------------------------------------------------------------- GameMaker runtime types
 struct RValue

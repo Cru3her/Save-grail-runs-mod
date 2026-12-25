@@ -829,7 +829,8 @@ static std::vector<int> ShownRuns()    // indexes into g_Runs that pass the filt
 
 // ------------------------------------------------------------------ renaming
 static bool g_Renaming = false;
-static std::string g_RenameBuf;
+static std::string g_RenameBuf, g_RenameStart;   // what is typed, and what the box started with
+static uint64_t g_RenameOpenedMs = 0;
 static constexpr size_t kMaxName = 32;
 // Typing into the name box. Returns 1 = Enter (save), -1 = Escape (cancel), 0 = still typing.
 static int RenameTyping()
@@ -854,7 +855,7 @@ static void FinishRename(bool save)
 		std::string n = g_RenameBuf;
 		while (!n.empty() && n.back() == ' ') n.pop_back();
 		while (!n.empty() && n.front() == ' ') n.erase(n.begin());
-		Runs_Rename(g_Runs[g_Sel], n);
+		if (n != g_RenameStart) Runs_Rename(g_Runs[g_Sel], n);   // unchanged: keep it as it was
 		UI_PlaySound("snd_menu_switch");
 	}
 	else UI_PlaySound("snd_menu_close");
@@ -1126,6 +1127,8 @@ static void DrawRunDetail(ImDrawList* dl, ImVec2 pa, ImVec2 pb)
 		if (g_RenameBuf.empty()) g_RenameBuf = ShortLabel(v, r);
 		if (g_RenameBuf.size() > kMaxName) g_RenameBuf.resize(kMaxName);
 		ImGui::GetIO().InputQueueCharacters.resize(0);
+		g_RenameStart = g_RenameBuf;
+		g_RenameOpenedMs = GetTickCount64();
 	}
 	std::string custom = CustomName(r);
 	if (g_Renaming)
@@ -1148,6 +1151,8 @@ static void DrawRunDetail(ImDrawList* dl, ImVec2 pa, ImVec2 pb)
 		Text(dl, g_FontBody, BodyPx(8.5f), ImVec2((fa.x + fb.x) / 2, fb.y + Ls(10)), C_INK_SOFT, "Enter to save  -  Esc to cancel", 1);
 		bool ok = GrailButton(dl, "renameok", oa, ob, "Save", BTN_GOLD, true, nullptr, 0, nullptr);
 		bool cancel = GrailButton(dl, "renamecancel", ca2, cb2, "Cancel", BTN_CREAM, true, nullptr, 0, nullptr);
+		// Save and Cancel appear where the Rename button was: the click (or double click) that opened the box must not press them
+		if (GetTickCount64() - g_RenameOpenedMs < 400) ok = cancel = false;
 		int typed = RenameTyping();
 		if (ok || typed == 1) FinishRename(true);
 		else if (cancel || typed == -1) FinishRename(false);
